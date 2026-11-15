@@ -60,10 +60,22 @@ class ReleasePreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one"):
             prepare.stage(self.root, self.inputs, self.root / "out")
 
-    def test_missing_notes_fail_even_in_build_only_mode(self):
+    def test_default_path_requires_exact_notes(self):
         (self.root / "release/notes/1.2.3.md").unlink()
         with self.assertRaises(FileNotFoundError):
             prepare.metadata(self.root)
+
+    def test_build_only_can_stage_without_authoring_release_notes(self):
+        (self.root / "release/notes/1.2.3.md").unlink()
+        result = prepare.stage(self.root, self.inputs, self.root / "out", build_only=True)
+        self.assertIsNone(result["notes_sha256"])
+        self.assertTrue((self.root / "out/SHA256SUMS.txt").is_file())
+
+    def test_publication_path_still_requires_exact_notes(self):
+        (self.root / "release/notes/1.2.3.md").unlink()
+        with self.assertRaises(FileNotFoundError):
+            prepare.stage(self.root, self.inputs, self.root / "out")
+        self.assertFalse((self.root / "out").exists())
 
     def test_wrong_repository_is_rejected(self):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "another/repo"}):

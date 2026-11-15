@@ -34,8 +34,12 @@ jobs:
         node --test release/test_github.cjs
     - name: Read the exact source version
       id: meta
+      env:
+        RELEASE_PUBLISH: ${{ inputs.publish }}
       run: |-
-        python3 release/prepare.py metadata > metadata.json
+        args=()
+        if [ "$RELEASE_PUBLISH" != "true" ]; then args+=(--build-only); fi
+        python3 release/prepare.py metadata "${args[@]}" > metadata.json
         echo "json=$(cat metadata.json)" >> "$GITHUB_OUTPUT"
     - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
       env:
@@ -61,7 +65,12 @@ jobs:
         name: internet-uptime-monitor-windows-x64
         path: .release-input/internet-uptime-monitor-windows-x64
     - name: Validate packages, notices and checksums
-      run: python3 release/prepare.py stage
+      env:
+        RELEASE_PUBLISH: ${{ inputs.publish }}
+      run: |-
+        args=()
+        if [ "$RELEASE_PUBLISH" != "true" ]; then args+=(--build-only); fi
+        python3 release/prepare.py stage "${args[@]}"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: release-candidate

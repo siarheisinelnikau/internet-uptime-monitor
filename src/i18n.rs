@@ -59,6 +59,7 @@ fn catalog() -> &'static BTreeMap<String, [String; 5]> {
     CATALOG.get_or_init(|| {
         include_str!("../assets/locales.psv")
             .lines()
+            .chain(include_str!("../assets/connections-locales.psv").lines())
             .map(|line| {
                 let mut fields = line.split('|');
                 let english = fields.next().expect("message key").to_owned();
@@ -156,7 +157,10 @@ mod tests {
         assert!(catalog().len() > 150);
         assert_eq!(
             catalog().len(),
-            include_str!("../assets/locales.psv").lines().count(),
+            include_str!("../assets/locales.psv").lines().count()
+                + include_str!("../assets/connections-locales.psv")
+                    .lines()
+                    .count(),
             "duplicate message key"
         );
         for (english, translations) in catalog() {

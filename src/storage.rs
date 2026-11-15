@@ -12,7 +12,7 @@ struct Observation {
 }
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
     observation: Observation,
     timeline_end: Option<f64>,
     prune_after: f64,
@@ -24,7 +24,7 @@ pub struct Span {
     pub ended_at: f64,
     pub state: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Outage {
     pub id: String,
     pub started_at: f64,
@@ -81,8 +81,13 @@ impl Store {
     pub fn memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }
-    fn from_connection(db: Connection) -> Result<Self> {
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    fn from_connection(mut db: Connection) -> Result<Self> {
+        let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            version <= 2,
+            "This history database was created by a newer application."
+        );
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY,checked_at REAL NOT NULL,state TEXT NOT NULL,latency_ms REAL,evidence TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS samples_time ON samples(checked_at);
@@ -91,18 +96,21 @@ impl Store {
             CREATE TABLE IF NOT EXISTS outages(id TEXT PRIMARY KEY,started_at REAL NOT NULL,ended_at REAL,last_seen_at REAL NOT NULL,cause TEXT NOT NULL,status TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS outages_time ON outages(last_seen_at);
             UPDATE outages SET ended_at=last_seen_at,status='interrupted' WHERE status='ongoing';
-            PRAGMA user_version=1;")?;
+            ")?;
+        crate::connections::history::migrate(&mut db)?;
         db.execute(
             "DELETE FROM samples WHERE checked_at<?",
             [now() - 30.0 * 86400.0],
         )?;
         let timeline_end = db.query_row("SELECT MAX(ended_at) FROM spans", [], |r| r.get(0))?;
-        Ok(Self {
+        let mut store = Self {
             db,
             observation: Observation::default(),
             timeline_end,
             prune_after: now() + 86400.0,
-        })
+        };
+        store.prune_connections(now(), &store.config()?.connections)?;
+        Ok(store)
     }
     pub fn config(&self) -> Result<Config> {
         let value: Option<String> = self

@@ -69,6 +69,9 @@ async function preflight({ github, context, core }) {
     throw new Error('Source version and checked commit do not match.');
   }
   if (publish) {
+    if (!/^[a-f0-9]{64}$/.test(info.notes_sha256 || '')) {
+      throw new Error('Publication requires reviewed release notes for this exact version.');
+    }
     await assertNewVersion(github, context.repo, info.tag);
     await assertTag(github, context.repo, info.tag, context.sha);
   }

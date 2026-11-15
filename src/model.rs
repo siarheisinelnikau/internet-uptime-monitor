@@ -23,6 +23,8 @@ pub struct Config {
     pub language: crate::i18n::Language,
     pub theme: crate::i18n::Theme,
     pub check_updates_automatically: bool,
+    pub reduced_motion: bool,
+    pub connections: crate::connections::Preferences,
     pub interval_seconds: u32,
     pub timeout_ms: u32,
     pub minimum_outage_seconds: u32,
@@ -36,6 +38,8 @@ impl Default for Config {
             language: crate::i18n::Language::English,
             theme: crate::i18n::Theme::Light,
             check_updates_automatically: true,
+            reduced_motion: false,
+            connections: crate::connections::Preferences::default(),
             interval_seconds: 5,
             timeout_ms: 1000,
             minimum_outage_seconds: 5,
@@ -56,6 +60,7 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        self.connections.validate()?;
         if !(2..=300).contains(&self.interval_seconds) {
             bail!("Check interval must be 2–300 seconds.");
         }
@@ -181,6 +186,8 @@ pub struct Status {
     pub demo: bool,
     #[serde(skip)]
     pub generation: u64,
+    #[serde(skip)]
+    pub connection_generation: u64,
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+pub mod connections;
 #[cfg(windows)]
 mod event_loop;
 pub mod i18n;

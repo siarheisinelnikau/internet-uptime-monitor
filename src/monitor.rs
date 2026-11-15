@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 
 pub type UiWaker = Box<dyn Fn(bool) + Send + Sync>;
 pub struct App {
+    #[cfg(feature = "screenshots")]
+    pub capture_error: Mutex<Option<String>>,
+    pub connections: Mutex<crate::connections::CollectionStatus>,
+    connection_gate: Mutex<()>,
+    connection_wake: Condvar,
     pub tray_available: AtomicBool,
     pub window_visible: AtomicBool,
     show_requested: AtomicBool,
@@ -32,7 +37,20 @@ impl App {
         let config = store.config()?;
         let latest = if demo { store.latest()? } else { None };
         let gateway = latest.as_ref().and_then(|s| s.router.address.clone());
+        let connection_status = crate::connections::CollectionStatus {
+            phase: if config.connections.enabled {
+                crate::connections::Phase::Waiting
+            } else {
+                crate::connections::Phase::Disabled
+            },
+            ..Default::default()
+        };
         Ok(Arc::new(Self {
+            #[cfg(feature = "screenshots")]
+            capture_error: Mutex::new(None),
+            connections: Mutex::new(connection_status),
+            connection_gate: Mutex::new(()),
+            connection_wake: Condvar::new(),
             tray_available: AtomicBool::new(false),
             window_visible: AtomicBool::new(true),
             show_requested: AtomicBool::new(false),
@@ -50,6 +68,7 @@ impl App {
                 config,
                 demo,
                 generation: 0,
+                connection_generation: 0,
             }),
             stopping: AtomicBool::new(false),
             wake: Condvar::new(),
@@ -69,8 +88,12 @@ impl App {
         store.interrupt()?;
         status.config = config;
         status.generation += 1;
+        status.connection_generation += 1;
         status.latest = None;
+        drop(store);
+        drop(status);
         self.wake.notify_all();
+        self.wake_connections();
         self.refresh_ui();
         Ok(())
     }
@@ -107,14 +130,18 @@ impl App {
         };
         self.store.lock().expect("store lock").interrupt()?;
         status.generation += 1;
+        status.connection_generation += 1;
         status.latest = None;
+        drop(status);
         self.wake.notify_all();
+        self.wake_connections();
         self.refresh_ui();
         Ok(())
     }
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         self.wake.notify_all();
+        self.wake_connections();
         if let Some(wake) = self.ui_waker.lock().expect("UI waker").as_ref() {
             wake(false);
         }
@@ -138,6 +165,160 @@ impl App {
                 .as_ref()
         {
             wake();
+        }
+    }
+    fn wake_connections(&self) {
+        let _guard = self.connection_gate.lock().expect("connection wake");
+        self.connection_wake.notify_all();
+    }
+    /// Inspector controls preserve the quality monitor's active observation.
+    pub fn set_connection_preferences(
+        &self,
+        preferences: crate::connections::Preferences,
+    ) -> Result<()> {
+        preferences.validate()?;
+        let mut status = self.status.lock().expect("status");
+        if status.demo {
+            bail!("Demo settings are read-only. Start without --demo to monitor your connection.");
+        }
+        let mut config = status.config.clone();
+        config.connections = preferences;
+        self.store.lock().expect("store").save_config(&config)?;
+        status.config = config;
+        status.connection_generation += 1;
+        self.connections.lock().expect("connection status").phase =
+            if !status.config.connections.enabled {
+                crate::connections::Phase::Disabled
+            } else if status.paused {
+                crate::connections::Phase::Paused
+            } else {
+                crate::connections::Phase::Waiting
+            };
+        drop(status);
+        self.wake_connections();
+        self.refresh_ui();
+        Ok(())
+    }
+    pub fn set_reduced_motion(&self, reduced: bool) -> Result<()> {
+        let mut status = self.status.lock().expect("status");
+        let mut config = status.config.clone();
+        config.reduced_motion = reduced;
+        if !status.demo {
+            self.store.lock().expect("store").save_config(&config)?;
+        }
+        status.config = config;
+        drop(status);
+        self.refresh_ui();
+        Ok(())
+    }
+    pub fn clear_connection_history(&self) -> Result<()> {
+        let mut status = self.status.lock().expect("status");
+        if status.demo {
+            bail!("This is a read-only demo. Start without --demo for live monitoring.");
+        }
+        self.store.lock().expect("store").clear_connections()?;
+        // An in-flight OS snapshot predating Clear must never reappear afterward.
+        status.connection_generation += 1;
+        drop(status);
+        self.wake_connections();
+        self.refresh_ui();
+        Ok(())
+    }
+    pub fn start_connections(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+        if self.snapshot().demo {
+            return None;
+        }
+        let app = Arc::clone(self);
+        Some(thread::spawn(move || {
+            app.run_connections(&mut crate::connections::SystemAdapter)
+        }))
+    }
+    fn run_connections(&self, adapter: &mut dyn crate::connections::Adapter) {
+        use crate::connections::{CollectionStatus, Phase, Snapshot, collect, retry_delay};
+        while !self.is_stopping() {
+            let before = self.snapshot();
+            let prefs = &before.config.connections;
+            let collection_started = Instant::now();
+            let result = collect(adapter, prefs, before.paused, before.demo);
+            let mut failed = result.as_ref().is_some_and(Result::is_err);
+            let current = self.status.lock().expect("status");
+            if current.connection_generation != before.connection_generation || self.is_stopping() {
+                continue;
+            }
+            let mut store = self.store.lock().expect("store");
+            let (mut published, saved) = match result {
+                Some(Ok(snapshot)) => {
+                    let status = CollectionStatus {
+                        phase: if snapshot.complete && snapshot.warnings.is_empty() {
+                            Phase::Recording
+                        } else {
+                            Phase::Partial
+                        },
+                        last_scan: Some(snapshot.observed_at),
+                        endpoints: snapshot.endpoints.len(),
+                        duration_ms: snapshot.duration_ms,
+                        warnings: snapshot.warnings.clone(),
+                    };
+                    (status, store.record_connections(&snapshot, prefs))
+                }
+                Some(Err(error)) => {
+                    let snapshot = Snapshot {
+                        observed_at: now(),
+                        duration_ms: collection_started
+                            .elapsed()
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64,
+                        endpoints: Vec::new(),
+                        complete: false,
+                        warnings: vec![error.to_string()],
+                    };
+                    let status = CollectionStatus {
+                        phase: Phase::Unavailable,
+                        last_scan: Some(snapshot.observed_at),
+                        endpoints: 0,
+                        duration_ms: snapshot.duration_ms,
+                        warnings: snapshot.warnings.clone(),
+                    };
+                    (status, store.record_connections(&snapshot, prefs))
+                }
+                None => (
+                    CollectionStatus {
+                        phase: if before.paused && prefs.enabled {
+                            Phase::Paused
+                        } else {
+                            Phase::Disabled
+                        },
+                        ..Default::default()
+                    },
+                    store.prune_connections(now(), prefs),
+                ),
+            };
+            if let Err(error) = saved {
+                failed = true;
+                published.phase = Phase::Error;
+                published.warnings.push(error.to_string());
+            }
+            drop(store);
+            drop(current);
+            let changed = {
+                let mut state = self.connections.lock().expect("connection status");
+                let changed = *state != published;
+                *state = published;
+                changed
+            };
+            if changed {
+                self.refresh_ui();
+            }
+            let delay = if prefs.enabled && !before.paused {
+                retry_delay(prefs, failed)
+            } else {
+                Duration::from_secs(3600)
+            };
+            let guard = self.connection_gate.lock().expect("connection wake");
+            let _ = self.connection_wake.wait_timeout_while(guard, delay, |_| {
+                !self.is_stopping()
+                    && self.snapshot().connection_generation == before.connection_generation
+            });
         }
     }
     pub fn request_window(&self) {
@@ -271,12 +452,168 @@ pub fn seed_demo(store: &mut Store) -> Result<()> {
             60.0,
         )?;
     }
+    // Documentation-only example addresses. These are never OS observations.
+    use crate::connections::{Endpoint, Process, Protocol, Snapshot};
+    let process = |pid, name: &str| Process {
+        pid,
+        created_ticks: Some(((now as u64 - 86400) + 11_644_473_600) * 10_000_000),
+        name: Some(name.into()),
+        path: Some(format!("C:/Examples/{name}")),
+    };
+    let mut times: Vec<i64> = (0..12)
+        .flat_map(|i| {
+            let start = now - (20 + i * 37) * 60;
+            (-30..=110).step_by(10).map(move |delta| start + delta)
+        })
+        .collect();
+    times.extend((0..=60).step_by(10).map(|delta| now - delta));
+    times.sort_unstable();
+    for at in times {
+        store.record_connections(
+            &Snapshot {
+                observed_at: at as f64,
+                duration_ms: 3,
+                complete: true,
+                warnings: Vec::new(),
+                endpoints: vec![
+                    Endpoint {
+                        process: process(640, "Example Browser.exe"),
+                        protocol: Protocol::Tcp,
+                        local: "127.0.0.1:50000".parse()?,
+                        remote: Some("192.0.2.20:443".parse()?),
+                        state: "Established".into(),
+                    },
+                    Endpoint {
+                        process: process(1280, "Example Call.exe"),
+                        protocol: Protocol::Udp,
+                        local: "0.0.0.0:53000".parse()?,
+                        remote: None,
+                        state: "Bound".into(),
+                    },
+                ],
+            },
+            &config.connections,
+        )?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clearing_history_discards_an_inflight_fake_snapshot() {
+        use crate::connections::*;
+        let app = App::new(Store::memory().unwrap(), false).unwrap();
+        app.set_connection_preferences(Preferences {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct Blocking {
+            ready: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Adapter for Blocking {
+            fn snapshot(&mut self) -> Result<Snapshot> {
+                self.ready.send(()).unwrap();
+                self.release.recv().unwrap();
+                Ok(Snapshot {
+                    observed_at: now(),
+                    duration_ms: 1,
+                    endpoints: Vec::new(),
+                    complete: true,
+                    warnings: Vec::new(),
+                })
+            }
+        }
+        let worker_app = app.clone();
+        let worker = thread::spawn(move || {
+            worker_app.run_connections(&mut Blocking {
+                ready: ready_tx,
+                release: release_rx,
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.clear_connection_history().unwrap();
+        release_tx.send(()).unwrap();
+        // A second collection proves the old snapshot was processed and rejected
+        // by the Clear generation, independently of shutdown cancellation.
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            app.store
+                .lock()
+                .unwrap()
+                .connections(&ConnectionQuery::range(0.0, now() + 1.0))
+                .unwrap()
+                .scan_count,
+            0
+        );
+        app.stop();
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+    }
+    #[test]
+    fn unavailable_adapter_records_a_gap_and_leaves_health_preferences_unchanged() {
+        use crate::connections::*;
+        struct Unavailable;
+        impl Adapter for Unavailable {
+            fn snapshot(&mut self) -> Result<Snapshot> {
+                bail!("fixture: capability unavailable");
+            }
+        }
+        let app = App::new(Store::memory().unwrap(), false).unwrap();
+        app.set_connection_preferences(Preferences {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let generation = app.snapshot().generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.set_ui_refresh_waker(move || {
+            let _ = tx.send(());
+        });
+        let worker_app = app.clone();
+        let worker = thread::spawn(move || worker_app.run_connections(&mut Unavailable));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(app.connections.lock().unwrap().phase, Phase::Unavailable);
+        let history = app
+            .store
+            .lock()
+            .unwrap()
+            .connections(&ConnectionQuery::range(0.0, now() + 1.0))
+            .unwrap();
+        assert!(history.rows.is_empty());
+        assert_eq!(history.scan_count, 1);
+        assert!(!history.scans[0].complete);
+        assert_eq!(app.snapshot().generation, generation);
+        assert!(!app.snapshot().paused);
+        app.stop();
+        worker.join().unwrap();
+    }
+    #[test]
+    fn inspector_controls_and_motion_preserve_health_observation_and_update_opt_out() {
+        let app = App::new(Store::memory().unwrap(), false).unwrap();
+        let config = Config {
+            check_updates_automatically: false,
+            ..Default::default()
+        };
+        app.configure(config).unwrap();
+        let generation = app.snapshot().generation;
+        app.set_connection_preferences(crate::connections::Preferences {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        app.set_reduced_motion(true).unwrap();
+        assert_eq!(app.snapshot().generation, generation);
+        let config = app.store.lock().unwrap().config().unwrap();
+        assert!(!config.check_updates_automatically);
+        assert!(config.connections.enabled);
+        assert!(config.reduced_motion);
+    }
     #[test]
     fn demo_is_isolated_and_controls_are_read_only() {
         let mut store = Store::memory().unwrap();

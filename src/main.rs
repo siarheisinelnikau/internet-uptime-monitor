@@ -131,12 +131,24 @@ fn run() -> Result<i32> {
     #[cfg(feature = "screenshots")]
     let capture_appearance = if std::env::var_os("UPTIME_SCREENSHOT_TO").is_some() {
         anyhow::ensure!(
+            PathBuf::from(std::env::var_os("UPTIME_SCREENSHOT_TO").unwrap()).is_absolute(),
+            "Screenshot output must be an absolute path."
+        );
+        anyhow::ensure!(
             options.demo && options.no_tray && std::env::args_os().any(|arg| arg == "--data-dir"),
             "Screenshot capture requires --demo --no-tray and an isolated --data-dir."
         );
         let view = std::env::var("UPTIME_SCREENSHOT_VIEW").unwrap_or_else(|_| "overview".into());
         anyhow::ensure!(
-            ["overview", "history", "reports", "settings"].contains(&view.as_str()),
+            [
+                "overview",
+                "history",
+                "connections",
+                "incident",
+                "reports",
+                "settings"
+            ]
+            .contains(&view.as_str()),
             "Unknown screenshot view: {view}"
         );
         let language = match std::env::var("UPTIME_SCREENSHOT_LANGUAGE")
@@ -274,6 +286,7 @@ fn run() -> Result<i32> {
         std::sync::atomic::Ordering::Release,
     );
     let monitor = app.start();
+    let connections = app.start_connections();
     let ipc = instance.start(&app);
     updates::Updater::start_automatic(&app);
     if let Some(port) = legacy {
@@ -317,12 +330,19 @@ fn run() -> Result<i32> {
     if let Some(monitor) = monitor {
         let _ = monitor.join();
     }
+    if let Some(connections) = connections {
+        let _ = connections.join();
+    }
     let _ = ipc.join();
     if let Some(tray) = tray {
         let _ = tray.join();
     }
     app.store.lock().expect("store").interrupt()?;
     result?;
+    #[cfg(feature = "screenshots")]
+    if let Some(error) = app.capture_error.lock().expect("capture error").take() {
+        bail!("{error}");
+    }
     Ok(0)
 }
 fn main() {

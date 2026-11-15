@@ -15,9 +15,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Provision shared updater source
-        shell: pwsh
-        run: ./scripts/provision-shared-updater.ps1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -53,9 +50,9 @@ jobs:
               if (!release.draft || release.target_commitish !== context.sha) core.setFailed('This release is published or belongs to another commit. Bump the version instead of replacing it.');
             } catch (error) { if (error.status !== 404) throw error; }
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+      - run: cargo clippy --locked --all-targets --all-features --jobs 2 -- -D warnings
+      - run: cargo test --locked --all-targets --all-features --jobs 2
+      - run: cargo build --locked --release --jobs 2
       - name: Package single executable
         shell: pwsh
         env:

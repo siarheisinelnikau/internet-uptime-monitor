@@ -228,13 +228,18 @@ impl Updater {
                 }
                 if Instant::now() >= next {
                     let status = app.snapshot();
-                    if !status.demo && status.config.check_updates_automatically {
+                    automatic_check(&status.config, status.demo, || {
                         let _ = app.updates.check();
-                    }
+                    });
                     next = Instant::now() + Duration::from_secs(86400);
                 }
             }
         });
+    }
+}
+fn automatic_check(config: &crate::model::Config, demo: bool, request: impl FnOnce()) {
+    if !demo && config.check_updates_automatically {
+        request();
     }
 }
 fn restart_args(runtime: &Runtime, paused: bool, hidden: bool) -> Vec<String> {
@@ -274,6 +279,19 @@ pub fn cleanup_after_update(directory: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_checks_make_no_request_when_opted_out_or_in_demo() {
+        let mut config = crate::model::Config {
+            check_updates_automatically: false,
+            ..Default::default()
+        };
+        automatic_check(&config, false, || panic!("opt-out made a startup request"));
+        config.check_updates_automatically = true;
+        automatic_check(&config, true, || panic!("demo made a startup request"));
+        let mut requests = 0;
+        automatic_check(&config, false, || requests += 1);
+        assert_eq!(requests, 1);
+    }
     #[test]
     fn restart_preserves_data_monitoring_and_window_state() {
         let runtime = Runtime {

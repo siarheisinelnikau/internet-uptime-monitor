@@ -91,7 +91,7 @@ impl SoftwareApp {
             self.monitor.clone(),
             self.instance.clone(),
             self.data.clone(),
-        );
+        )?;
         self.window = Some(SoftwareWindow {
             native,
             surface,

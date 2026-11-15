@@ -1,4 +1,6 @@
 //! Native egui desktop interface. No browser, webview, or localhost listener.
+#[path = "connection_view.rs"]
+mod connection_view;
 #[cfg(windows)]
 use crate::platform;
 use crate::{
@@ -10,6 +12,8 @@ use crate::{
     storage::Report,
     updates,
 };
+#[cfg(feature = "screenshots")]
+use anyhow::Context;
 use anyhow::Result;
 use chrono::{Local, TimeZone};
 #[cfg(not(windows))]
@@ -97,6 +101,7 @@ fn status_text(ui: &egui::Ui, color: Color32) -> Color32 {
 enum View {
     Overview,
     History,
+    Connections,
     Reports,
     Settings,
 }
@@ -193,6 +198,7 @@ pub fn icon() -> egui::IconData {
 }
 
 pub struct NativeApp {
+    inspector: connection_view::ConnectionView,
     #[cfg(feature = "screenshots")]
     frames: u32,
     app: Arc<App>,
@@ -216,7 +222,7 @@ impl NativeApp {
         app: Arc<App>,
         instance: Arc<Instance>,
         data: PathBuf,
-    ) -> Self {
+    ) -> Result<Self> {
         let config = app.snapshot().config;
         let language = config.language;
         apply_theme(context, config.theme);
@@ -237,6 +243,7 @@ impl NativeApp {
         app.updates.set_waker(move || ctx.request_repaint());
         let (sender, receiver) = mpsc::channel();
         let mut native = Self {
+            inspector: connection_view::ConnectionView::new(&app, context),
             #[cfg(feature = "screenshots")]
             frames: 0,
             app,
@@ -270,18 +277,36 @@ impl NativeApp {
         native.refresh(context);
         #[cfg(feature = "screenshots")]
         if std::env::var_os("UPTIME_SCREENSHOT_TO").is_some() {
-            if let Ok((_, Ok(report))) = native.receiver.recv_timeout(Duration::from_secs(5)) {
-                native.report = Some(report);
-                native.fetching = false;
-            }
+            let (_, report) = native
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .context("Timed out preparing capture history")?;
+            native.report = Some(report.map_err(anyhow::Error::msg)?);
+            native.fetching = false;
             native.view = match std::env::var("UPTIME_SCREENSHOT_VIEW").as_deref() {
                 Ok("history") => View::History,
+                Ok("connections") | Ok("incident") => View::Connections,
                 Ok("reports") => View::Reports,
                 Ok("settings") => View::Settings,
                 _ => View::Overview,
             };
+            if std::env::var("UPTIME_SCREENSHOT_VIEW").as_deref() == Ok("incident") {
+                let incident = native
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.outages.first())
+                    .cloned()
+                    .context("No demo incident is available for capture")?;
+                native.inspector.select_incident(incident);
+            }
+            if native.view == View::Connections {
+                native
+                    .inspector
+                    .prepare_capture(native.period.range())
+                    .map_err(anyhow::Error::msg)?;
+            }
         }
-        native
+        Ok(native)
     }
     fn refresh(&mut self, ctx: &egui::Context) {
         if self.fetching {
@@ -379,6 +404,7 @@ impl NativeApp {
                 for (view, name) in [
                     (View::Overview, t("Overview")),
                     (View::History, t("Outage history")),
+                    (View::Connections, t("App connections")),
                     (View::Reports, t("Reports")),
                     (View::Settings, t("Settings")),
                 ] {
@@ -761,7 +787,10 @@ impl NativeApp {
                     self.view = View::History;
                 }
             });
-            outage_table(ui, report, 0, 4, language);
+            if let Some(incident) = outage_table(ui, report, 0, 4, language) {
+                self.inspector.select_incident(incident);
+                self.view = View::Connections;
+            }
         });
         muted(
             ui,
@@ -806,7 +835,10 @@ impl NativeApp {
                         (duration(report.downtime_seconds, language)).to_string(),
                     ],
                 ));
-                outage_table(ui, report, self.cause, 500, language);
+                if let Some(incident) = outage_table(ui, report, self.cause, 500, language) {
+                    self.inspector.select_incident(incident);
+                    self.view = View::Connections;
+                }
                 if report.outages_truncated {
                     muted(
                         ui,
@@ -935,7 +967,7 @@ impl NativeApp {
         if columns_count == 1 { ui.add_space(16.0); }
         self.updates(ui);
         ui.add_space(16.0);
-        card(ui).show(ui,|ui| {ui.heading(t("On this computer"));muted(ui,t("History folder")); ui.add(egui::Label::new(self.data.display().to_string()).truncate()).on_hover_text(self.data.display().to_string());muted(ui,t("Raw checks are retained for 30 days. Outages and connection intervals are retained indefinitely."));
+        card(ui).show(ui,|ui| {ui.heading(t("On this computer"));muted(ui,t("History folder")); ui.add(egui::Label::new(self.data.display().to_string()).truncate()).on_hover_text(self.data.display().to_string());muted(ui,t("Raw network checks: 30 days. Outages and health intervals are retained. Application history limits are in App connections."));
             #[cfg(windows)] {let mut enabled=platform::startup_enabled();if ui.checkbox(&mut enabled,t("Start quietly with Windows")).changed() && let Err(error)=platform::set_startup(enabled,&self.data) {self.notice=Some(diagnostic(language, &error.to_string()));}}
         });
         });
@@ -964,6 +996,13 @@ impl NativeApp {
                 ui.selectable_value(&mut self.config.theme, Theme::Dark, t("Dark"));
             });
             muted(ui, t("Applied immediately and saved automatically."));
+            let mut reduced = self.config.reduced_motion;
+            if ui.checkbox(&mut reduced, t("Reduce motion")).changed() {
+                match self.app.set_reduced_motion(reduced) {
+                    Ok(()) => self.config.reduced_motion = reduced,
+                    Err(error) => self.notice = Some(diagnostic(language, &error.to_string())),
+                }
+            }
         });
         if previous != (self.config.language, self.config.theme) {
             if let Err(error) = self
@@ -1057,7 +1096,7 @@ fn outage_table(
     cause: usize,
     limit: usize,
     language: Language,
-) {
+) -> Option<crate::storage::Outage> {
     let t = |key| tr(language, key);
     let events: Vec<_> = report
         .outages
@@ -1078,9 +1117,10 @@ fn outage_table(
             t("Interruptions will appear here when they are observed."),
         );
         ui.add_space(14.0);
-        return;
+        return None;
     }
     ui.add_space(12.0);
+    let mut selection = None;
     egui::Grid::new(ui.id().with("outages"))
         .striped(true)
         .spacing([18.0, 12.0])
@@ -1096,7 +1136,13 @@ fn outage_table(
             }
             ui.end_row();
             for event in events {
-                ui.label(timestamp(event.started_at));
+                if ui
+                    .selectable_label(false, timestamp(event.started_at))
+                    .on_hover_text(t("View incident evidence"))
+                    .clicked()
+                {
+                    selection = Some(event.clone());
+                }
                 ui.strong(duration(event.duration_seconds, language));
                 ui.colored_label(
                     status_text(ui, state_color(&event.cause)),
@@ -1121,9 +1167,18 @@ fn outage_table(
                 ui.end_row();
             }
         });
+    selection
 }
 impl NativeApp {
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
+        self.inspector.receive(&mut self.config, &self.app);
+        ctx.style_mut(|style| {
+            style.animation_time = if self.config.reduced_motion {
+                0.0
+            } else {
+                0.14
+            }
+        });
         let language = self.config.language;
         let t = |key| tr(language, key);
         if !self.app.window_visible.load(Ordering::Acquire) {
@@ -1149,12 +1204,19 @@ impl NativeApp {
                     pixels.size[1] as u32,
                     image::ColorType::Rgba8,
                 ) {
-                    self.notice = Some(diagnostic(language, &error.to_string()));
+                    *self.app.capture_error.lock().expect("capture error") =
+                        Some(format!("Could not save capture: {error}"));
+                    self.app.stop();
                 } else {
                     self.app.stop();
                 }
             }
             self.frames += 1;
+            if self.frames > 180 {
+                *self.app.capture_error.lock().expect("capture error") =
+                    Some("Capture exceeded its finite frame budget.".into());
+                self.app.stop();
+            }
             if self.frames == 3 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
@@ -1177,7 +1239,10 @@ impl NativeApp {
             self.fetching = false;
             if generation == self.generation {
                 match result {
-                    Ok(report) => self.report = Some(report),
+                    Ok(report) => {
+                        self.inspector.update_incident(&report);
+                        self.report = Some(report);
+                    }
                     Err(error) => {
                         self.notice = Some(translate_message(
                             language,
@@ -1208,6 +1273,7 @@ impl NativeApp {
                         RichText::new(match self.view {
                             View::Overview => t("Your internet, on record."),
                             View::History => t("Every disconnect, documented."),
+                            View::Connections => t("Your apps, in context."),
                             View::Reports => t("A clear story. Ready to share."),
                             View::Settings => t("Make yourself comfortable."),
                         })
@@ -1229,6 +1295,7 @@ impl NativeApp {
                     });
                 });
                 if before != self.period {
+                    self.inspector.invalidate();
                     self.generation += 1;
                     self.last_refresh = Instant::now() - Duration::from_secs(10);
                 }
@@ -1301,6 +1368,12 @@ impl NativeApp {
                         match self.view {
                             View::Overview => self.overview(ui),
                             View::History => self.history(ui),
+                            View::Connections => self.inspector.show(
+                                ui,
+                                &self.app,
+                                &mut self.config,
+                                self.period.range(),
+                            ),
                             View::Reports => self.reports(ui),
                             View::Settings => self.settings(ui),
                         }
@@ -1343,7 +1416,7 @@ pub fn run(app: Arc<App>, instance: Arc<Instance>, data: PathBuf, hidden: bool) 
     run_native(
         "Internet Uptime Monitor",
         options,
-        Box::new(move |cc| Ok(Box::new(NativeApp::new(&cc.egui_ctx, app, instance, data)))),
+        Box::new(move |cc| Ok(Box::new(NativeApp::new(&cc.egui_ctx, app, instance, data)?))),
     )
     .map_err(|e| anyhow::anyhow!("Could not create the native window: {e}"))
 }

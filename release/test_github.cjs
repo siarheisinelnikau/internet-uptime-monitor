@@ -46,6 +46,25 @@ test('version comparison uses numbers rather than strings', () => {
   assert.throws(() => release.compare('v1.2.3-beta', 'v1.2.3'));
 });
 
+for (const publish of [false, true]) {
+  test(`missing notes are ${publish ? 'rejected for publication' : 'allowed for source-only checks'}`, async () => {
+    const f = fixture();
+    const oldMetadata = process.env.RELEASE_METADATA, oldPublish = process.env.RELEASE_PUBLISH;
+    try {
+      process.env.RELEASE_METADATA = JSON.stringify({ repository: 'owner/test', commit: f.context.sha,
+        tag: 'v1.2.3', version: '1.2.3', notes_sha256: null });
+      process.env.RELEASE_PUBLISH = String(publish);
+      if (publish) await assert.rejects(release.preflight(f), /reviewed release notes/);
+      else await release.preflight(f);
+      assert.deepEqual(f.calls, []);
+    } finally {
+      if (oldMetadata === undefined) delete process.env.RELEASE_METADATA; else process.env.RELEASE_METADATA = oldMetadata;
+      if (oldPublish === undefined) delete process.env.RELEASE_PUBLISH; else process.env.RELEASE_PUBLISH = oldPublish;
+      f.cleanup();
+    }
+  });
+}
+
 test('an automatic tooling check cannot authorize publication', () => {
   const f = fixture();
   try { f.context.eventName = 'push';

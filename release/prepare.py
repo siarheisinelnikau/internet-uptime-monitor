@@ -32,7 +32,7 @@ def configuration(root):
     return json.loads((root / "release/config.json").read_text(encoding="utf-8"))
 
 
-def metadata(root):
+def metadata(root, *, build_only=False):
     config = configuration(root)
     if config["kind"] == "go":
         source = (root / "internal/buildinfo/version.go").read_text(encoding="utf-8")
@@ -44,15 +44,18 @@ def metadata(root):
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
         raise ValueError("Only stable semantic versions can be published")
     notes_path = f"release/notes/{version}.md"
-    notes = (root / notes_path).read_text(encoding="utf-8")
-    if len(notes.strip()) < 100 or version not in notes:
+    notes_file = root / notes_path
+    notes = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else None
+    if notes is None and not build_only:
+        raise FileNotFoundError(notes_file)
+    if notes is not None and (len(notes.strip()) < 100 or version not in notes):
         raise ValueError("Add reviewed English release notes for this exact version")
     repository = os.environ.get("GITHUB_REPOSITORY", config["repository"])
     if repository != config["repository"]:
         raise ValueError("Release repository does not match the canonical project")
     return {"repository": repository, "product": config["product"], "version": version,
             "tag": f"v{version}", "notes": notes_path,
-            "notes_sha256": hashlib.sha256(notes.encode()).hexdigest(),
+            "notes_sha256": hashlib.sha256(notes.encode()).hexdigest() if notes is not None else None,
             "commit": os.environ.get("GITHUB_SHA", "")}
 
 
@@ -129,8 +132,8 @@ def notice_archive(root, input_root, destination):
             archive.writestr(info, source.read_bytes())
 
 
-def stage(root, input_root, output):
-    meta = metadata(root)
+def stage(root, input_root, output, *, build_only=False):
+    meta = metadata(root, build_only=build_only)
     config = configuration(root)
     if output.exists():
         raise ValueError("Use a fresh staging directory")
@@ -179,16 +182,17 @@ def stage(root, input_root, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["metadata", "stage"])
+    parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
     if args.command == "metadata":
-        meta = metadata(ROOT)
+        meta = metadata(ROOT, build_only=args.build_only)
         for key in ["version", "tag"]:
             if os.environ.get("GITHUB_OUTPUT"):
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                     output.write(f"{key}={meta[key]}\n")
         print(json.dumps(meta))
     else:
-        stage(ROOT, ROOT / ".release-input", ROOT / ".release-stage")
+        stage(ROOT, ROOT / ".release-input", ROOT / ".release-stage", build_only=args.build_only)
 
 
 if __name__ == "__main__":
